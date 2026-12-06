@@ -456,6 +456,91 @@ func TestToolResultWithoutImageAddsNoUserMessage(t *testing.T) {
 	}
 }
 
+func TestReviewParallelImageAttribution(t *testing.T) {
+	translate := func(imageOwner string) string {
+		var results []interface{}
+		for _, id := range []string{"read_A", "read_B"} {
+			content := []interface{}{map[string]interface{}{"type": "text", "text": "ok"}}
+			if id == imageOwner {
+				content = append(content, map[string]interface{}{
+					"type":   "image",
+					"source": map[string]interface{}{"type": "base64", "media_type": "image/png", "data": "QUJD"},
+				})
+			}
+			results = append(results, map[string]interface{}{"type": "tool_result", "tool_use_id": id, "content": content})
+		}
+		return string(mustJSON(t, convertUserMessage(results)))
+	}
+	if a, b := translate("read_A"), translate("read_B"); a == b {
+		t.Fatalf("different tool image owners produce identical messages: %s", a)
+	}
+}
+
+func TestParallelToolResultImageGroupsPreserveOrder(t *testing.T) {
+	var req map[string]interface{}
+	if err := json.Unmarshal([]byte(`{
+		"messages":[
+			{"role":"assistant","content":[
+				{"type":"tool_use","id":"read_A","name":"Read","input":{"file_path":"a.png"}},
+				{"type":"tool_use","id":"read_B","name":"Read","input":{"file_path":"b.png"}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"read_B","content":[
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"REVG"}},
+					{"type":"text","text":"ok"},
+					{"type":"image_url","image_url":{"url":"https://example.com/b2.png"}}
+				]},
+				{"type":"tool_result","tool_use_id":"read_A","content":[
+					{"type":"text","text":"ok"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}
+				]},
+				{"type":"text","text":"Compare the tool results."}
+			]}
+		]
+	}`), &req); err != nil {
+		t.Fatal(err)
+	}
+
+	out := anthropicToOpenAIRequest(req, "m")
+	msgs := out["messages"].([]interface{})
+	if len(msgs) != 4 {
+		t.Fatalf("expected assistant + 2 tool + user messages, got %s", mustJSON(t, msgs))
+	}
+	for i, id := range []string{"read_B", "read_A"} {
+		tool := msgs[i+1].(map[string]interface{})
+		if tool["role"] != "tool" || tool["tool_call_id"] != id || tool["content"] != "ok" {
+			t.Fatalf("expected text-only tool message for %s, got %s", id, mustJSON(t, tool))
+		}
+	}
+
+	user := msgs[3].(map[string]interface{})
+	parts, ok := user["content"].([]interface{})
+	if user["role"] != "user" || !ok || len(parts) != 6 {
+		t.Fatalf("expected user text and two labeled image groups, got %s", mustJSON(t, user))
+	}
+	if part := parts[0].(map[string]interface{}); part["type"] != "text" || part["text"] != "Compare the tool results." {
+		t.Fatalf("expected the original user text first, got %s", mustJSON(t, part))
+	}
+	for index, id := range map[int]string{1: "read_B", 4: "read_A"} {
+		part := parts[index].(map[string]interface{})
+		label, _ := part["text"].(string)
+		if part["type"] != "text" || !strings.Contains(label, `tool_call_id="`+id+`"`) {
+			t.Errorf("expected the image group for %s at part %d, got %s", id, index, mustJSON(t, part))
+		}
+	}
+	for index, url := range map[int]string{
+		2: "data:image/png;base64,REVG",
+		3: "https://example.com/b2.png",
+		5: "data:image/png;base64,QUJD",
+	} {
+		part := parts[index].(map[string]interface{})
+		image, _ := part["image_url"].(map[string]interface{})
+		if part["type"] != "image_url" || image["url"] != url {
+			t.Errorf("expected image %s at part %d, got %s", url, index, mustJSON(t, part))
+		}
+	}
+}
+
 // mustJSON renders v as JSON, failing the test on error.
 func mustJSON(t *testing.T, v interface{}) []byte {
 	t.Helper()
