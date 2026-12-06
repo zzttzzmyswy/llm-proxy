@@ -24,7 +24,7 @@ import (
 )
 
 // version is reported in the startup log and on the admin page.
-const version = "0.16.1"
+const version = "0.16.2"
 
 // The configuration layer lives in scheme.go: this process runs exactly one
 // scheme file, and that file is the only source of upstream, VLM and routing
@@ -1941,6 +1941,12 @@ func convertAnthropicMessage(m interface{}) []interface{} {
 func convertUserMessage(content interface{}) []interface{} {
 	var parts []interface{}
 	var out []interface{}
+	// Images nested in a tool_result cannot stay in the role=tool message: OpenAI's
+	// chat schema carries text only there, and a gateway that relays the request
+	// back into the Messages API rejects the whole call with "tool_result.content.0:
+	// Input tag 'image_url' ...". They are collected here and re-homed on the user
+	// message that follows the tool results, which every gateway accepts.
+	var toolImages []interface{}
 	switch c := content.(type) {
 	case string:
 		if c != "" {
@@ -1955,7 +1961,9 @@ func convertUserMessage(content interface{}) []interface{} {
 			}
 			switch b["type"] {
 			case "tool_result":
-				out = append(out, convertToolResult(b))
+				tool, images := convertToolResult(b)
+				out = append(out, tool)
+				toolImages = append(toolImages, images...)
 			case "text":
 				if s, ok := b["text"].(string); ok && s != "" {
 					parts = append(parts, map[string]interface{}{"type": "text", "text": s})
@@ -1969,6 +1977,16 @@ func convertUserMessage(content interface{}) []interface{} {
 				// OpenAI gateway; stripped.
 			}
 		}
+	}
+	if len(toolImages) > 0 {
+		// The marker keeps the model aware of where the image came from even when
+		// the tool_result itself carried no text, so the user message is never an
+		// unexplained picture.
+		parts = append(parts, map[string]interface{}{
+			"type": "text",
+			"text": "工具结果中的图片如下：",
+		})
+		parts = append(parts, toolImages...)
 	}
 	if len(parts) > 0 {
 		out = append(out, map[string]interface{}{"role": "user", "content": collapseContent(parts)})
@@ -2002,24 +2020,30 @@ func collapseContent(parts []interface{}) interface{} {
 }
 
 // convertToolResult turns an Anthropic tool_result block into an OpenAI
-// role=tool message.
-func convertToolResult(b map[string]interface{}) map[string]interface{} {
+// role=tool message. Images inside the result are returned separately: they cannot
+// be part of the tool message, so the caller re-homes them on the user message
+// that follows.
+func convertToolResult(b map[string]interface{}) (map[string]interface{}, []interface{}) {
 	id, _ := b["tool_use_id"].(string)
+	content, images := convertToolResultContent(b["content"])
 	return map[string]interface{}{
 		"role":         "tool",
 		"tool_call_id": id,
-		"content":      convertToolResultContent(b["content"]),
-	}
+		"content":      content,
+	}, images
 }
 
-// convertToolResultContent translates tool_result content (string or block
-// array) into OpenAI tool-message content, converting nested images.
-func convertToolResultContent(v interface{}) interface{} {
+// convertToolResultContent translates tool_result content (string or block array)
+// into OpenAI tool-message content. Nested images are returned as image_url parts
+// for the caller to place on a following user message instead of in the tool
+// message itself.
+func convertToolResultContent(v interface{}) (interface{}, []interface{}) {
 	switch c := v.(type) {
 	case string:
-		return c
+		return c, nil
 	case []interface{}:
 		var parts []interface{}
+		var images []interface{}
 		for _, item := range c {
 			b, ok := item.(map[string]interface{})
 			if !ok {
@@ -2032,13 +2056,17 @@ func convertToolResultContent(v interface{}) interface{} {
 				}
 			case "image":
 				if p := imageToOpenAIPart(b); p != nil {
-					parts = append(parts, p)
+					images = append(images, p)
+				}
+			case "image_url":
+				if p := imageBlockToOpenAIPart(b); p != nil {
+					images = append(images, p)
 				}
 			}
 		}
-		return collapseContent(parts)
+		return collapseContent(parts), images
 	}
-	return ""
+	return "", nil
 }
 
 // convertAssistantMessage turns an Anthropic assistant message into an OpenAI
