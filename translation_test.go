@@ -360,6 +360,187 @@ func TestAnthropicToOpenAIRequestTools(t *testing.T) {
 	}
 }
 
+// Regression (MYS-3295): an image nested in an Anthropic tool_result must not be
+// translated into an image_url part of the role=tool message. OpenAI's chat schema
+// carries text only there, so a gateway that relays the request back into the
+// Messages API rejects the whole call with
+// "messages.N.content.0.tool_result.content.0: Input tag 'image_url' found using
+// 'type' does not match any of the expected tags: ...", which Claude Code surfaces
+// as "API Error: 400" for the entire conversation. The image is hoisted into a
+// user message that follows the tool result instead.
+func TestToolResultImageHoistedOutOfToolMessage(t *testing.T) {
+	var req map[string]interface{}
+	if err := json.Unmarshal([]byte(`{
+		"model":"m","max_tokens":64,
+		"messages":[
+			{"role":"assistant","content":[
+				{"type":"tool_use","id":"tu_img","name":"Read","input":{"file_path":"/tmp/a.png"}},
+				{"type":"tool_use","id":"tu_tty","name":"Bash","input":{"command":"ls"}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"tu_img","content":[
+					{"type":"text","text":"/tmp/a.png"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}
+				]},
+				{"type":"tool_result","tool_use_id":"tu_tty","content":[{"type":"text","text":"ok"}]}
+			]}
+		]
+	}`), &req); err != nil {
+		t.Fatal(err)
+	}
+
+	out := anthropicToOpenAIRequest(req, "m")
+	msgs := out["messages"].([]interface{})
+	if len(msgs) != 4 {
+		t.Fatalf("expected assistant + 2 tool + hoisted image message, got %d: %s", len(msgs), mustJSON(t, out))
+	}
+
+	for i := 1; i <= 2; i++ {
+		tool := msgs[i].(map[string]interface{})
+		if tool["role"] != "tool" {
+			t.Fatalf("msg %d must stay a role=tool message, got %+v", i, tool)
+		}
+		if strings.Contains(string(mustJSON(t, tool)), "image_url") {
+			t.Fatalf("a tool message must never carry an image part, got %+v", tool)
+		}
+	}
+	if got := msgs[1].(map[string]interface{})["content"]; got != "/tmp/a.png" {
+		t.Fatalf("the tool message must keep only its text content, got %v", got)
+	}
+	if got := msgs[2].(map[string]interface{})["content"]; got != "ok" {
+		t.Fatalf("a text-only tool_result must be untouched, got %v", got)
+	}
+
+	hoisted := msgs[3].(map[string]interface{})
+	if hoisted["role"] != "user" {
+		t.Fatalf("hoisted tool images must travel in a user message, got %+v", hoisted)
+	}
+	parts, ok := hoisted["content"].([]interface{})
+	if !ok {
+		t.Fatalf("the hoisted message must carry part array content, got %+v", hoisted["content"])
+	}
+	var sawImage bool
+	for _, p := range parts {
+		b, _ := p.(map[string]interface{})
+		if b == nil || b["type"] != "image_url" {
+			continue
+		}
+		sawImage = true
+		u, _ := b["image_url"].(map[string]interface{})
+		if u["url"] != "data:image/png;base64,QUJD" {
+			t.Fatalf("the hoisted image must keep its data URL, got %v", u["url"])
+		}
+	}
+	if !sawImage {
+		t.Fatalf("the hoisted user message must carry the image, got %+v", parts)
+	}
+}
+
+// A tool_result holding only text must not grow an extra user message: the
+// hoisting path above only fires when an image was actually present.
+func TestToolResultWithoutImageAddsNoUserMessage(t *testing.T) {
+	var req map[string]interface{}
+	if err := json.Unmarshal([]byte(`{
+		"model":"m","max_tokens":64,
+		"messages":[
+			{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"ls"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"text","text":"ok"}]}]}
+		]
+	}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	out := anthropicToOpenAIRequest(req, "m")
+	msgs := out["messages"].([]interface{})
+	if len(msgs) != 2 {
+		t.Fatalf("a text-only tool_result must translate to exactly assistant + tool, got %d: %s", len(msgs), mustJSON(t, out))
+	}
+}
+
+func TestReviewParallelImageAttribution(t *testing.T) {
+	translate := func(imageOwner string) string {
+		var results []interface{}
+		for _, id := range []string{"read_A", "read_B"} {
+			content := []interface{}{map[string]interface{}{"type": "text", "text": "ok"}}
+			if id == imageOwner {
+				content = append(content, map[string]interface{}{
+					"type":   "image",
+					"source": map[string]interface{}{"type": "base64", "media_type": "image/png", "data": "QUJD"},
+				})
+			}
+			results = append(results, map[string]interface{}{"type": "tool_result", "tool_use_id": id, "content": content})
+		}
+		return string(mustJSON(t, convertUserMessage(results)))
+	}
+	if a, b := translate("read_A"), translate("read_B"); a == b {
+		t.Fatalf("different tool image owners produce identical messages: %s", a)
+	}
+}
+
+func TestParallelToolResultImageGroupsPreserveOrder(t *testing.T) {
+	var req map[string]interface{}
+	if err := json.Unmarshal([]byte(`{
+		"messages":[
+			{"role":"assistant","content":[
+				{"type":"tool_use","id":"read_A","name":"Read","input":{"file_path":"a.png"}},
+				{"type":"tool_use","id":"read_B","name":"Read","input":{"file_path":"b.png"}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"read_B","content":[
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"REVG"}},
+					{"type":"text","text":"ok"},
+					{"type":"image_url","image_url":{"url":"https://example.com/b2.png"}}
+				]},
+				{"type":"tool_result","tool_use_id":"read_A","content":[
+					{"type":"text","text":"ok"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}
+				]},
+				{"type":"text","text":"Compare the tool results."}
+			]}
+		]
+	}`), &req); err != nil {
+		t.Fatal(err)
+	}
+
+	out := anthropicToOpenAIRequest(req, "m")
+	msgs := out["messages"].([]interface{})
+	if len(msgs) != 4 {
+		t.Fatalf("expected assistant + 2 tool + user messages, got %s", mustJSON(t, msgs))
+	}
+	for i, id := range []string{"read_B", "read_A"} {
+		tool := msgs[i+1].(map[string]interface{})
+		if tool["role"] != "tool" || tool["tool_call_id"] != id || tool["content"] != "ok" {
+			t.Fatalf("expected text-only tool message for %s, got %s", id, mustJSON(t, tool))
+		}
+	}
+
+	user := msgs[3].(map[string]interface{})
+	parts, ok := user["content"].([]interface{})
+	if user["role"] != "user" || !ok || len(parts) != 6 {
+		t.Fatalf("expected user text and two labeled image groups, got %s", mustJSON(t, user))
+	}
+	if part := parts[0].(map[string]interface{}); part["type"] != "text" || part["text"] != "Compare the tool results." {
+		t.Fatalf("expected the original user text first, got %s", mustJSON(t, part))
+	}
+	for index, id := range map[int]string{1: "read_B", 4: "read_A"} {
+		part := parts[index].(map[string]interface{})
+		label, _ := part["text"].(string)
+		if part["type"] != "text" || !strings.Contains(label, `tool_call_id="`+id+`"`) {
+			t.Errorf("expected the image group for %s at part %d, got %s", id, index, mustJSON(t, part))
+		}
+	}
+	for index, url := range map[int]string{
+		2: "data:image/png;base64,REVG",
+		3: "https://example.com/b2.png",
+		5: "data:image/png;base64,QUJD",
+	} {
+		part := parts[index].(map[string]interface{})
+		image, _ := part["image_url"].(map[string]interface{})
+		if part["type"] != "image_url" || image["url"] != url {
+			t.Errorf("expected image %s at part %d, got %s", url, index, mustJSON(t, part))
+		}
+	}
+}
+
 // mustJSON renders v as JSON, failing the test on error.
 func mustJSON(t *testing.T, v interface{}) []byte {
 	t.Helper()
